@@ -232,10 +232,20 @@ func runnerDemand(p *v1.Pod) (v1.ResourceName, int64, error) {
 	return resource, n, nil
 }
 
-// FIFO protects an older runner during a temporary capacity shortage. An
-// older runner which cannot fit on an empty pool cannot consume those slots.
+// canEverFit reports whether pod's demand could ever be admitted on an empty
+// eligible pool. FIFO protects an older runner during a temporary capacity
+// shortage; an older runner whose demand cannot fit even on the empty pool
+// cannot consume those slots. A LeaderWorkerSet group competes for its whole
+// footprint — per-member demand times the declared group size — and its
+// members may spread across eligible nodes or sit on CPU nodes as
+// placeholders, so the group is bounded by the eligible-pool total rather
+// than by any single node.
 func canEverFit(nodes []*framework.NodeInfo, pod *v1.Pod, resource v1.ResourceName, count int64, offloaded bool) bool {
-	var localTotal int64
+	need := count
+	if _, ok := gangKey(pod); ok && gangSize(pod) > 1 {
+		need = count * int64(gangSize(pod))
+	}
+	var localTotal, poolTotal int64
 	cpuTarget := false
 	for _, info := range nodes {
 		n := info.Node()
@@ -243,21 +253,29 @@ func canEverFit(nodes []*framework.NodeInfo, pod *v1.Pod, resource v1.ResourceNa
 			continue
 		}
 		capacity := n.Status.Allocatable[resource]
-		if isVirtualNode(n) && !offloaded {
+		virtual := isVirtualNode(n)
+		if virtual && !offloaded {
 			continue
 		}
-		if !isVirtualNode(n) {
+		if !virtual {
 			localTotal += capacity.Value()
 		}
+		poolTotal += capacity.Value()
 		if !nodeMatchesPodSelection(n, pod) {
 			continue
 		}
-		if capacity.Value() >= count {
+		if capacity.Value() >= need {
 			return true
 		}
-		if capacity.IsZero() && !isVirtualNode(n) && !podRequestsNPU(pod, resource) {
+		if capacity.IsZero() && !virtual && !podRequestsNPU(pod, resource) {
 			cpuTarget = true
 		}
+	}
+	if need > count {
+		// A gang may spread its members across the eligible pool and its
+		// placeholders may sit on CPU nodes, so the whole group is bounded by
+		// the empty-pool total of the eligible nodes.
+		return poolTotal >= need
 	}
 	return cpuTarget && localTotal >= count
 }
