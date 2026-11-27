@@ -2,7 +2,9 @@ package arcsync
 
 import (
 	"context"
+	"fmt"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,6 +21,8 @@ import (
 	"k8s.io/client-go/tools/cache"
 	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
 	"k8s.io/klog/v2"
+	podresources "k8s.io/kubernetes/pkg/api/v1/resource"
+	v1helper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
 	"k8s.io/kubernetes/pkg/scheduler/framework"
 )
 
@@ -33,15 +37,22 @@ const (
 	// the namespace forms its own queue (original per-namespace behavior).
 	SchedulerQueueAnnotation = "ascend-ci.com/scheduler-queue"
 	stateKey                 = Name + "/state"
+
+	// tentativeClaimMaxAge bounds how long a tentative reservation survives
+	// without informer evidence about its runner. With a pod lister the bound is
+	// not used: retirement is driven by confirmed deletion, replacement or
+	// terminal phase instead (see retireTentativeClaim).
+	tentativeClaimMaxAge = 10 * time.Second
 )
 
 type reservation struct {
-	nodeName  string
-	count     int64
-	timestamp time.Time
-	baseName  string
-	namespace string
-	groupKey  string
+	nodeName     string
+	count        int64
+	resourceName v1.ResourceName
+	timestamp    time.Time
+	baseName     string
+	namespace    string
+	groupKey     string
 }
 
 type ARCSync struct {
@@ -79,6 +90,15 @@ func New(ctx context.Context, _ runtime.Object, h framework.Handle) (framework.P
 		nsLister:             h.SharedInformerFactory().Core().V1().Namespaces().Lister(),
 		inFlightReservations: make(map[string]reservation),
 	}
+
+	// Reconcile confirmed runner-pod deletions by UID as soon as the informer
+	// reports them, instead of waiting for a scheduling cycle to notice. The
+	// same Delete notification also reaches the scheduler's own event handler,
+	// which requeues waiting runners through the events this plugin registers
+	// (EventsToRegister), so the successor is woken and admitted promptly.
+	h.SharedInformerFactory().Core().V1().Pods().Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		DeleteFunc: pl.forgetDeletedClaim,
+	})
 
 	dynamicClient, err := dynamic.NewForConfig(h.KubeConfig())
 	if err != nil {
@@ -177,12 +197,69 @@ func nodeMatchesPodSelection(node *v1.Node, pod *v1.Pod) bool {
 	return nodeSelectorTermsMatch(labels.Set(node.Labels), required.NodeSelectorTerms)
 }
 
-func getBaseName(name string) string {
-	suffix := "-workflow"
-	if len(name) > len(suffix) && name[len(name)-len(suffix):] == suffix {
-		return name[:len(name)-len(suffix)]
+// workflowRunner identifies ARC's physical workload within its own namespace.
+func workflowRunner(p *v1.Pod) string {
+	if runner := p.Labels["runner-pod"]; runner != "" {
+		return runner
 	}
-	return name
+	if strings.HasSuffix(p.Name, "-workflow") {
+		return strings.TrimSuffix(p.Name, "-workflow")
+	}
+	return ""
+}
+
+// runnerDemand uses ARC's workload annotation, falling back to the older label
+// triplet for installations which have not enabled the annotation.
+func runnerDemand(p *v1.Pod) (v1.ResourceName, int64, error) {
+	raw, annotated := p.Annotations["actions.github.com/job-npu"]
+	count, labeled := p.Labels[RequiredNPUCount]
+	if !annotated && !labeled {
+		return "", 0, nil
+	}
+	name := p.Labels[ResourceDomain] + "/" + p.Labels[ResourceModel]
+	if annotated {
+		var ok bool
+		name, count, ok = strings.Cut(raw, ":")
+		if !ok {
+			return "", 0, fmt.Errorf("invalid job-npu %q", raw)
+		}
+	}
+	n, err := strconv.ParseInt(strings.TrimSpace(count), 10, 32)
+	resource := v1.ResourceName(strings.TrimSpace(name))
+	if err != nil || n <= 0 || !v1helper.IsExtendedResourceName(resource) {
+		return "", 0, fmt.Errorf("invalid NPU demand %q:%q", name, count)
+	}
+	return resource, n, nil
+}
+
+// FIFO protects an older runner during a temporary capacity shortage. An
+// older runner which cannot fit on an empty pool cannot consume those slots.
+func canEverFit(nodes []*framework.NodeInfo, pod *v1.Pod, resource v1.ResourceName, count int64, offloaded bool) bool {
+	var localTotal int64
+	cpuTarget := false
+	for _, info := range nodes {
+		n := info.Node()
+		if n == nil || !canScheduleOnNode(pod, n) {
+			continue
+		}
+		capacity := n.Status.Allocatable[resource]
+		if isVirtualNode(n) && !offloaded {
+			continue
+		}
+		if !isVirtualNode(n) {
+			localTotal += capacity.Value()
+		}
+		if !nodeMatchesPodSelection(n, pod) {
+			continue
+		}
+		if capacity.Value() >= count {
+			return true
+		}
+		if capacity.IsZero() && !isVirtualNode(n) && !podRequestsNPU(pod, resource) {
+			cpuTarget = true
+		}
+	}
+	return cpuTarget && localTotal >= count
 }
 
 // isOldestPendingRunner returns true if no older unbound runner pod (same NPU type,
@@ -201,12 +278,10 @@ func getBaseName(name string) string {
 // npuFIFOPool when NamespaceOffloading is active, or nodeSelector comparison
 // otherwise) ensures that runners targeting different scheduling pools do not
 // block each other.
-func (pl *ARCSync) isOldestPendingRunner(pod *v1.Pod, nsHasOffloading bool) bool {
+func (pl *ARCSync) isOldestPendingRunner(pod *v1.Pod, resource v1.ResourceName, nodes []*framework.NodeInfo, nsHasOffloading bool) bool {
 	if pl.podLister == nil {
 		return true
 	}
-	resDomain := pod.Labels[ResourceDomain]
-	resModel := pod.Labels[ResourceModel]
 
 	allPods, err := pl.podLister.List(labels.Everything())
 	if err != nil {
@@ -286,10 +361,8 @@ func (pl *ARCSync) isOldestPendingRunner(pod *v1.Pod, nsHasOffloading bool) bool
 		if qOf(p.Namespace) != myQueue {
 			continue
 		}
-		if p.Labels[RequiredNPUCount] == "" {
-			continue
-		}
-		if p.Labels[ResourceDomain] != resDomain || p.Labels[ResourceModel] != resModel {
+		otherResource, count, err := runnerDemand(p)
+		if err != nil || otherResource != resource || p.DeletionTimestamp != nil || p.Spec.SchedulerName != pod.Spec.SchedulerName {
 			continue
 		}
 		if nsHasOffloading {
@@ -310,6 +383,9 @@ func (pl *ARCSync) isOldestPendingRunner(pod *v1.Pod, nsHasOffloading bool) bool
 		}
 		pTime := effTime(p)
 		if pTime.Before(myTime) || (pTime.Equal(myTime) && fifoTiebreak(p) < myTiebreak) {
+			if !canEverFit(nodes, p, resource, count, nsHasOffloading) {
+				continue
+			}
 			klog.V(4).InfoS("ARCSync: FIFO block — older runner exists",
 				"pod", pod.Name, "olderPod", p.Name,
 				"podCreated", myTime, "olderCreated", pTime)
@@ -324,6 +400,55 @@ func npuFIFOPool(pod *v1.Pod) string {
 		return v
 	}
 	return "local"
+}
+
+// forgetDeletedClaim drops the tentative reservation of a runner pod the
+// informer reports as deleted. It is the by-UID counterpart of the deletion
+// reconciliation in PreFilter and tolerates tombstones from informer restarts.
+func (pl *ARCSync) forgetDeletedClaim(obj interface{}) {
+	pod, ok := obj.(*v1.Pod)
+	if !ok {
+		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
+		if !ok {
+			return
+		}
+		pod, ok = tombstone.Obj.(*v1.Pod)
+		if !ok {
+			return
+		}
+	}
+	pl.mu.Lock()
+	delete(pl.inFlightReservations, string(pod.UID))
+	pl.mu.Unlock()
+}
+
+// retireTentativeClaim reports whether an in-flight reservation must be
+// dropped before it can block admission, together with the reason.
+//
+// The claim is kept only while its runner may still be about to consume, or is
+// consuming, the reserved capacity: the informer still knows the pod under the
+// same UID and the pod has not reached a terminal phase. The runner being
+// bound-but-absent-from-the-snapshot is an outstanding bind and stays charged
+// until the snapshot owns the charge. When no informer evidence is available
+// (unit tests without a pod lister), the original age bound applies.
+func (pl *ARCSync) retireTentativeClaim(uid string, res reservation, now time.Time) (string, bool) {
+	if pl.podLister == nil {
+		if now.Sub(res.timestamp) > tentativeClaimMaxAge {
+			return "expired without informer evidence", true
+		}
+		return "", false
+	}
+	p, err := pl.podLister.Pods(res.namespace).Get(res.baseName)
+	if err != nil {
+		return "runner pod is gone", true
+	}
+	if string(p.UID) != uid {
+		return "runner pod was replaced with a different UID", true
+	}
+	if p.Status.Phase == v1.PodSucceeded || p.Status.Phase == v1.PodFailed {
+		return "runner pod reached a terminal phase", true
+	}
+	return "", false
 }
 
 // schedulerQueue returns the FIFO queue a namespace belongs to: the value of the
@@ -382,15 +507,14 @@ func sameGang(a, b *v1.Pod) bool {
 }
 
 func (pl *ARCSync) PreFilter(ctx context.Context, state *framework.CycleState, pod *v1.Pod) (*framework.PreFilterResult, *framework.Status) {
-	reqCountStr, ok := pod.Labels[RequiredNPUCount]
-	if !ok {
-		return nil, framework.NewStatus(framework.Success, "")
+	fullResourceName, reqCount, err := runnerDemand(pod)
+	if err != nil {
+		return nil, framework.NewStatus(framework.UnschedulableAndUnresolvable, err.Error())
 	}
-
-	reqCount, _ := strconv.Atoi(reqCountStr)
-	resDomain := pod.Labels[ResourceDomain]
-	resModel := pod.Labels[ResourceModel]
-	fullResourceName := v1.ResourceName(resDomain + "/" + resModel)
+	if reqCount == 0 {
+		return nil, nil
+	}
+	resDomain, resModel, _ := strings.Cut(string(fullResourceName), "/")
 
 	// Gang (LeaderWorkerSet) awareness. The group's own current footprint must be
 	// added back when checking whether the whole group fits, so a member is not
@@ -413,7 +537,7 @@ func (pl *ARCSync) PreFilter(ctx context.Context, state *framework.CycleState, p
 	pl.mu.Lock()
 
 	activeWorkflows := make(map[string]bool)
-	knownPodUIDs := make(map[string]bool)
+	observed := make([]reservation, 0)
 	nodePhysicalUsage := make(map[string]int64)
 	nsLocalPhysicalUsage := make(map[string]int64)
 	virtualNodes := make(map[string]bool)
@@ -432,23 +556,16 @@ func (pl *ARCSync) PreFilter(ctx context.Context, state *framework.CycleState, p
 		}
 		for _, podInfo := range nodeInfo.Pods {
 			p := podInfo.Pod
+			delete(pl.inFlightReservations, string(p.UID)) // the scheduler snapshot now owns this charge
 			if p.Status.Phase == v1.PodSucceeded || p.Status.Phase == v1.PodFailed || p.UID == pod.UID {
 				continue
-			}
-			knownPodUIDs[string(p.UID)] = true
-			baseName := getBaseName(p.Name)
-			if p.Name != baseName {
-				activeWorkflows[baseName] = true
 			}
 			if virt {
 				continue
 			}
-			var podUsage int64
-			for _, container := range p.Spec.Containers {
-				if q, exists := container.Resources.Requests[fullResourceName]; exists {
-					podUsage += q.Value()
-				}
-			}
+			requests := podresources.PodRequests(p, podresources.PodResourcesOptions{})
+			q := requests[fullResourceName]
+			podUsage := q.Value()
 			if val, exists := p.Labels[AllocatedNPUCount]; exists {
 				if p.Labels[ResourceDomain] == resDomain && p.Labels[ResourceModel] == resModel {
 					count, _ := strconv.ParseInt(val, 10, 64)
@@ -456,6 +573,16 @@ func (pl *ARCSync) PreFilter(ctx context.Context, state *framework.CycleState, p
 						podUsage = count
 					}
 				}
+			}
+			if podUsage > 0 {
+				runner := workflowRunner(p)
+				if runner != "" {
+					activeWorkflows[p.Namespace+"/"+runner] = true
+				}
+			}
+			if res, declared, _ := runnerDemand(p); res == fullResourceName && declared > podUsage {
+				gKey, _ := gangKey(p)
+				observed = append(observed, reservation{nodeName: nodeName, namespace: p.Namespace, baseName: p.Name, groupKey: gKey, count: declared - podUsage})
 			}
 			physUsage += podUsage
 			if isGang && sameGang(pod, p) {
@@ -477,16 +604,39 @@ func (pl *ARCSync) PreFilter(ctx context.Context, state *framework.CycleState, p
 		nodeTotalOccupied[nodeName] = usage
 	}
 
+	// Tentative claims cover the Reserve→snapshot-visibility window of a runner
+	// that requests zero devices. A claim is retired by confirmed evidence — the
+	// informer no longer knows the runner, the name now belongs to a different
+	// UID, or the runner reached a terminal phase — or, when the informer cannot
+	// be consulted, by the age bound. Retirement itself never requests a
+	// scheduling cycle: waiters are woken by the pod and node events registered
+	// in EventsToRegister, and every cycle re-derives the claim set from live
+	// evidence, so a successor woken after any of those events observes the
+	// retired state. An outstanding bind stays charged until the snapshot owns
+	// the charge (the walk above) or positive evidence says the runner is gone.
 	now := time.Now()
 	nsLocalReservated := make(map[string]int64)
 	for uid, res := range pl.inFlightReservations {
-		if !knownPodUIDs[uid] {
-			if now.Sub(res.timestamp) > 10*time.Second {
-				delete(pl.inFlightReservations, uid)
-				continue
-			}
+		if reason, retired := pl.retireTentativeClaim(uid, res, now); retired {
+			delete(pl.inFlightReservations, uid)
+			klog.V(2).InfoS("ARCSync: retired tentative reservation",
+				"runner", res.baseName, "namespace", res.namespace, "node", res.nodeName, "reason", reason)
+			continue
 		}
-		if activeWorkflows[res.baseName] {
+		if res.resourceName == fullResourceName {
+			observed = append(observed, res)
+		}
+	}
+	// The first physical scheduling cycle for a workflow consumes its own
+	// runner's earmark. This uses the same association as a bound workflow.
+	if podRequestsNPU(pod, fullResourceName) {
+		runner := workflowRunner(pod)
+		if runner != "" {
+			activeWorkflows[pod.Namespace+"/"+runner] = true
+		}
+	}
+	for _, res := range observed {
+		if activeWorkflows[res.namespace+"/"+res.baseName] {
 			continue
 		}
 		if virtualNodes[res.nodeName] {
@@ -528,7 +678,7 @@ func (pl *ARCSync) PreFilter(ctx context.Context, state *framework.CycleState, p
 		for nodeName, usage := range nsLocalPhysicalUsage {
 			nsLocalOccupied[nodeName] = usage + nsLocalReservated[nodeName]
 		}
-		pl.applyLiqoComparison(nodeInfos, pod, resDomain, resModel, fullResourceName, nsLocalOccupied, nodeFreeNPU, nsOffloading, int64(reqCount), virtualNodes)
+		pl.applyLiqoComparison(nodeInfos, pod, resDomain, resModel, fullResourceName, nsLocalOccupied, nodeFreeNPU, nsOffloading, reqCount, virtualNodes)
 
 		if queueLimit, qFound := getQueueNpuLimit(pod, pl.queueLister, fullResourceName); qFound {
 			var nsOccupied int64
@@ -538,7 +688,7 @@ func (pl *ARCSync) PreFilter(ctx context.Context, state *framework.CycleState, p
 			for _, res := range nsLocalReservated {
 				nsOccupied += res
 			}
-			if nsOccupied+int64(reqCount) > queueLimit {
+			if nsOccupied+reqCount > queueLimit {
 				for nodeName := range nodeFreeNPU {
 					if !virtualNodes[nodeName] {
 						delete(nodeFreeNPU, nodeName)
@@ -589,6 +739,9 @@ func (pl *ARCSync) PreFilter(ctx context.Context, state *framework.CycleState, p
 	}
 	// Add back the group's own footprint (assumed/bound members in the snapshot plus
 	// any runner-placeholder reservations) so a member is not blocked by its own peers.
+	// Both sources count each member exactly once: a placeholder runner carries no
+	// container request, so it appears only in groupReserved, while a pod that
+	// requests the resource appears only in groupSnapshotUsage.
 	groupOwn := groupReserved + groupSnapshotUsage
 	hasCandidate := totalNPUFree+groupOwn >= need
 
@@ -596,17 +749,17 @@ func (pl *ARCSync) PreFilter(ctx context.Context, state *framework.CycleState, p
 		klog.InfoS("ARCSync: PreFilter rejected pod (whole gang cannot fit)",
 			"pod", pod.Name, "perPod", reqCount, "need", need, "free", totalNPUFree,
 			"groupOwn", groupOwn, "isGang", isGang)
-		return nil, framework.NewStatus(framework.Unschedulable, "Not enough NPU to place the whole gang")
+		return nil, framework.NewStatus(framework.Unschedulable, "No node has enough available NPU slots to place the whole gang")
 	}
 
-	if !pl.isOldestPendingRunner(pod, nsHasOffloading) {
+	if workflowRunner(pod) == "" && !pl.isOldestPendingRunner(pod, fullResourceName, nodeInfos, nsHasOffloading) {
 		klog.InfoS("ARCSync: FIFO hold — waiting for older runner pods",
 			"pod", pod.Name)
 		return nil, framework.NewStatus(framework.Unschedulable, "FIFO: waiting for older runner pods to be scheduled first")
 	}
 
 	state.Write(stateKey, &preFilterState{
-		requiredCount: int64(reqCount),
+		requiredCount: reqCount,
 		resourceName:  fullResourceName,
 		nodeFreeNPU:   nodeFreeNPU,
 	})
@@ -627,10 +780,8 @@ func hasPendingRunnerOnNode(nodeInfos []*framework.NodeInfo, nodeName, resDomain
 			if p == nil {
 				continue
 			}
-			if p.Labels[RequiredNPUCount] == "" {
-				continue
-			}
-			if p.Labels[ResourceDomain] != resDomain || p.Labels[ResourceModel] != resModel {
+			res, _, _ := runnerDemand(p)
+			if res != v1.ResourceName(resDomain+"/"+resModel) {
 				continue
 			}
 			if p.Status.Phase == v1.PodPending {
@@ -704,7 +855,7 @@ func (pl *ARCSync) applyLiqoComparison(
 
 	localHasCandidate := false
 	for nodeName, free := range nodeFreeNPU {
-		if !virtualNodes[nodeName] && free >= int64(reqCount) {
+		if !virtualNodes[nodeName] && free >= reqCount {
 			localHasCandidate = true
 			break
 		}
@@ -750,12 +901,11 @@ func (pl *ARCSync) Filter(ctx context.Context, state *framework.CycleState, pod 
 	if !exists {
 		return framework.NewStatus(framework.Unschedulable, "node not eligible for NPU scheduling")
 	}
-	// Runner pods carry required-npu-count for reservation but don't request
-	// NPU in their containers — they run on CPU nodes while NPU is reserved
-	// elsewhere. Only enforce NPU capacity for pods that actually request NPU
-	// resources in their containers; for others, let the default scheduler's
-	// NodeResourcesFit and NodeAffinity filters handle placement.
-	if !podRequestsNPU(pod, data.resourceName) {
+	// An NPU node must fit its own logical and physical load. A CPU-only
+	// runner can still land on a CPU node after PreFilter charged the shared
+	// pool for its future workflow.
+	capacity := nodeInfo.Node().Status.Allocatable[data.resourceName]
+	if capacity.IsZero() && !podRequestsNPU(pod, data.resourceName) {
 		return framework.NewStatus(framework.Success, "")
 	}
 	if free < data.requiredCount {
@@ -765,12 +915,9 @@ func (pl *ARCSync) Filter(ctx context.Context, state *framework.CycleState, pod 
 }
 
 func podRequestsNPU(pod *v1.Pod, resourceName v1.ResourceName) bool {
-	for _, container := range pod.Spec.Containers {
-		if _, exists := container.Resources.Requests[resourceName]; exists {
-			return true
-		}
-	}
-	return false
+	requests := podresources.PodRequests(pod, podresources.PodResourcesOptions{})
+	q := requests[resourceName]
+	return q.Sign() > 0
 }
 
 func (pl *ARCSync) Score(ctx context.Context, state *framework.CycleState, pod *v1.Pod, nodeName string) (int64, *framework.Status) {
@@ -819,12 +966,13 @@ func (pl *ARCSync) Reserve(ctx context.Context, state *framework.CycleState, pod
 	pl.mu.Lock()
 	defer pl.mu.Unlock()
 	pl.inFlightReservations[podKey] = reservation{
-		nodeName:  nodeName,
-		count:     data.requiredCount,
-		timestamp: time.Now(),
-		baseName:  getBaseName(pod.Name),
-		namespace: pod.Namespace,
-		groupKey:  gKey,
+		nodeName:     nodeName,
+		count:        data.requiredCount,
+		resourceName: data.resourceName,
+		timestamp:    time.Now(),
+		baseName:     pod.Name,
+		namespace:    pod.Namespace,
+		groupKey:     gKey,
 	}
 	klog.InfoS("ARCSync: Reserved NPU slots", "pod", pod.Name, "node", nodeName, "count", data.requiredCount)
 	return framework.NewStatus(framework.Success, "")
@@ -877,8 +1025,12 @@ func (pl *ARCSync) PostBind(ctx context.Context, state *framework.CycleState, po
 // deadlock the pool. While waiting, each member's Reserve keeps holding its node, so
 // freed NPU accumulates for the group instead of being backfilled by PR pods.
 func (pl *ARCSync) Permit(ctx context.Context, state *framework.CycleState, pod *v1.Pod, nodeName string) (*framework.Status, time.Duration) {
-	// Only govern pods we actually schedule (those carrying required-npu-count).
-	if _, managed := pod.Labels[RequiredNPUCount]; !managed {
+	// Only govern pods whose demand PreFilter resolved in this cycle — from the
+	// workload annotation or the legacy label triplet. Reading the state
+	// PreFilter wrote keeps admission and the peer barrier on the same demand
+	// source, so an annotation-only runner can no longer be charged for NPU
+	// while skipping the gang barrier.
+	if _, err := state.Read(stateKey); err != nil {
 		return framework.NewStatus(framework.Success, ""), 0
 	}
 	key, ok := gangKey(pod)

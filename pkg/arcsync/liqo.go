@@ -94,14 +94,8 @@ func calcVirtualNodeOccupied(nodeInfo *framework.NodeInfo, resDomain, resModel s
 		if p.Status.Phase == v1.PodSucceeded || p.Status.Phase == v1.PodFailed {
 			continue
 		}
-		if p.Labels[RequiredNPUCount] == "" {
-			continue
-		}
-		if p.Labels[ResourceDomain] != resDomain || p.Labels[ResourceModel] != resModel {
-			continue
-		}
-		count, err := strconv.ParseInt(p.Labels[RequiredNPUCount], 10, 64)
-		if err != nil {
+		res, count, err := runnerDemand(p)
+		if err != nil || res != v1.ResourceName(resDomain+"/"+resModel) {
 			continue
 		}
 		occupied += count

@@ -959,10 +959,10 @@ func TestPreFilterRejectsWhenRunnerReservationsExceedNPU(t *testing.T) {
 	pl := &ARCSync{
 		handle:               fwk,
 		inFlightReservations: map[string]reservation{
-			"runner1-uid": {nodeName: "npu-1", count: 4, timestamp: now, baseName: "runner1", namespace: "ns1"},
-			"runner2-uid": {nodeName: "npu-1", count: 4, timestamp: now, baseName: "runner2", namespace: "ns1"},
-			"runner3-uid": {nodeName: "npu-1", count: 4, timestamp: now, baseName: "runner3", namespace: "ns1"},
-			"runner4-uid": {nodeName: "npu-1", count: 4, timestamp: now, baseName: "runner4", namespace: "ns1"},
+			"runner1-uid": {resourceName: testFullResName, nodeName: "npu-1", count: 4, timestamp: now, baseName: "runner1", namespace: "ns1"},
+			"runner2-uid": {resourceName: testFullResName, nodeName: "npu-1", count: 4, timestamp: now, baseName: "runner2", namespace: "ns1"},
+			"runner3-uid": {resourceName: testFullResName, nodeName: "npu-1", count: 4, timestamp: now, baseName: "runner3", namespace: "ns1"},
+			"runner4-uid": {resourceName: testFullResName, nodeName: "npu-1", count: 4, timestamp: now, baseName: "runner4", namespace: "ns1"},
 		},
 	}
 
@@ -986,9 +986,9 @@ func TestPreFilterAllowsRunnerWhenReservationsBelowNPU(t *testing.T) {
 	pl := &ARCSync{
 		handle:               fwk,
 		inFlightReservations: map[string]reservation{
-			"runner1-uid": {nodeName: "npu-1", count: 4, timestamp: now, baseName: "runner1", namespace: "ns1"},
-			"runner2-uid": {nodeName: "npu-1", count: 4, timestamp: now, baseName: "runner2", namespace: "ns1"},
-			"runner3-uid": {nodeName: "npu-1", count: 4, timestamp: now, baseName: "runner3", namespace: "ns1"},
+			"runner1-uid": {resourceName: testFullResName, nodeName: "npu-1", count: 4, timestamp: now, baseName: "runner1", namespace: "ns1"},
+			"runner2-uid": {resourceName: testFullResName, nodeName: "npu-1", count: 4, timestamp: now, baseName: "runner2", namespace: "ns1"},
+			"runner3-uid": {resourceName: testFullResName, nodeName: "npu-1", count: 4, timestamp: now, baseName: "runner3", namespace: "ns1"},
 		},
 	}
 
