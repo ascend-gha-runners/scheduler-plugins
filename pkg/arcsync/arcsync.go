@@ -20,6 +20,7 @@ import (
 	corev1listers "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	corev1helpers "k8s.io/component-helpers/scheduling/corev1"
+	"k8s.io/component-helpers/scheduling/corev1/nodeaffinity"
 	"k8s.io/klog/v2"
 	podresources "k8s.io/kubernetes/pkg/api/v1/resource"
 	v1helper "k8s.io/kubernetes/pkg/apis/core/v1/helper"
@@ -177,24 +178,17 @@ func podToleratesNodeTaints(pod *v1.Pod, node *v1.Node) bool {
 	return !isUntolerated
 }
 
-// nodeMatchesPodSelection 判断节点是否同时满足 pod 的两类放置约束：
-// spec.nodeSelector（label 精确相等）与
-// spec.affinity.nodeAffinity.requiredDuringSchedulingIgnoredDuringExecution
-// （terms 之间 OR，term 内条件 AND，复用 liqo.go 的 nodeSelectorTermsMatch）。
-func nodeMatchesPodSelection(node *v1.Node, pod *v1.Pod) bool {
-	for k, v := range pod.Spec.NodeSelector {
-		if node.Labels[k] != v {
+// Compile nodeSelector and required node affinity once per runner. Use the same
+// hard placement constraints for both sides of a FIFO comparison.
+func podNodeMatcher(pod *v1.Pod) func(*v1.Node) bool {
+	required := nodeaffinity.GetRequiredNodeAffinity(pod)
+	return func(node *v1.Node) bool {
+		if node == nil || !canScheduleOnNode(pod, node) {
 			return false
 		}
+		matches, _ := required.Match(node)
+		return matches
 	}
-	if pod.Spec.Affinity == nil || pod.Spec.Affinity.NodeAffinity == nil {
-		return true
-	}
-	required := pod.Spec.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution
-	if required == nil {
-		return true
-	}
-	return nodeSelectorTermsMatch(labels.Set(node.Labels), required.NodeSelectorTerms)
 }
 
 // workflowRunner identifies ARC's physical workload within its own namespace.
@@ -232,72 +226,68 @@ func runnerDemand(p *v1.Pod) (v1.ResourceName, int64, error) {
 	return resource, n, nil
 }
 
-// canEverFit reports whether pod's demand could ever be admitted on an empty
-// eligible pool. FIFO protects an older runner during a temporary capacity
-// shortage; an older runner whose demand cannot fit even on the empty pool
-// cannot consume those slots. A LeaderWorkerSet group competes for its whole
-// footprint — per-member demand times the declared group size — and its
-// members may spread across eligible nodes or sit on CPU nodes as
-// placeholders, so the group is bounded by the eligible-pool total rather
-// than by any single node.
-func canEverFit(nodes []*framework.NodeInfo, pod *v1.Pod, resource v1.ResourceName, count int64, offloaded bool) bool {
-	need := count
-	if _, ok := gangKey(pod); ok && gangSize(pod) > 1 {
-		need = count * int64(gangSize(pod))
-	}
-	var localTotal, poolTotal int64
-	cpuTarget := false
-	for _, info := range nodes {
-		n := info.Node()
-		if n == nil || !canScheduleOnNode(pod, n) {
-			continue
-		}
-		capacity := n.Status.Allocatable[resource]
-		virtual := isVirtualNode(n)
-		if virtual && !offloaded {
-			continue
-		}
-		if !virtual {
-			localTotal += capacity.Value()
-		}
-		poolTotal += capacity.Value()
-		if !nodeMatchesPodSelection(n, pod) {
-			continue
-		}
-		if capacity.Value() >= need {
-			return true
-		}
-		if capacity.IsZero() && !virtual && !podRequestsNPU(pod, resource) {
-			cpuTarget = true
-		}
-	}
-	if need > count {
-		// A gang may spread its members across the eligible pool and its
-		// placeholders may sit on CPU nodes, so the whole group is bounded by
-		// the empty-pool total of the eligible nodes.
-		return poolTotal >= need
-	}
-	return cpuTarget && localTotal >= count
+type fifoNode struct {
+	node     *v1.Node
+	capacity int64
 }
 
-// isOldestPendingRunner returns true if no older unbound runner pod (same NPU type,
-// same FIFO queue, same scheduling pool) exists. The FIFO queue is the namespace's
-// scheduler-queue annotation (or the namespace name when unset), so several
-// namespaces can be merged into one queue — see schedulerQueue.
-// This enforces strict FIFO within a scheduling pool: a runner pod only proceeds
-// when it is the oldest waiting one in its pool. Using CreationTimestamp avoids the
-// backoff side-effect where older (more-retried) pods accumulate longer backoff
-// delays and get jumped by newer pods.
-//
-// Only unbound pods (Spec.NodeName == "") are compared — pods already assigned to
-// a node are past the scheduling decision and must not block new pods. Queue
-// scoping (shared scheduler-queue annotation) controls which namespaces block each
-// other; by default each namespace is its own queue. Pool-based grouping (via
-// npuFIFOPool when NamespaceOffloading is active, or nodeSelector comparison
-// otherwise) ensures that runners targeting different scheduling pools do not
-// block each other.
-func (pl *ARCSync) isOldestPendingRunner(pod *v1.Pod, resource v1.ResourceName, nodes []*framework.NodeInfo, nsHasOffloading bool) bool {
-	if pl.podLister == nil {
+// fifoPool is built once per scheduling cycle from the current runner's
+// eligible nodes. The full snapshot is only needed for CPU placeholders
+// and offloading rules in other namespaces.
+type fifoPool struct {
+	current    *v1.Pod
+	resource   v1.ResourceName
+	nodes      []*framework.NodeInfo
+	candidates []fifoNode
+}
+
+// canEverFit tests the older runner against the current runner's candidates.
+// Use allocatable, never current free slots: a temporary shortage is exactly
+// when FIFO must protect an older request. Each gang member must fit on one
+// node, but different members can use different nodes in the intersection.
+func (pool *fifoPool) canEverFit(older *v1.Pod, count int64) bool {
+	members := int64(1)
+	if _, ok := gangKey(older); ok {
+		members = int64(gangSize(older))
+	}
+	matches := podNodeMatcher(older)
+	var slots int64
+	sharedCPU := false
+	for _, candidate := range pool.candidates {
+		if !matches(candidate.node) {
+			continue
+		}
+		if candidate.capacity == 0 {
+			sharedCPU = true
+			continue
+		}
+		slots += candidate.capacity / count
+		if slots >= members {
+			return true
+		}
+	}
+	// CPU placeholders can reserve from the local pool even when their
+	// placement constraints exclude NPU nodes. Require a common CPU target.
+	if !sharedCPU || podRequestsNPU(older, pool.resource) {
+		return false
+	}
+	var localCapacity int64
+	for _, info := range pool.nodes {
+		n := info.Node()
+		if n == nil || isVirtualNode(n) || !canScheduleOnNode(pool.current, n) || !canScheduleOnNode(older, n) {
+			continue
+		}
+		capacity := n.Status.Allocatable[pool.resource]
+		localCapacity += capacity.Value()
+	}
+	return localCapacity/count >= members
+}
+
+// isOldestPendingRunner enforces FIFO within a scheduler queue only for
+// runners that can compete for the same nodes. Creation time preserves order
+// across scheduler backoff and retries.
+func (pl *ARCSync) isOldestPendingRunner(pool *fifoPool) bool {
+	if pl.podLister == nil || len(pool.candidates) == 0 {
 		return true
 	}
 
@@ -307,7 +297,19 @@ func (pl *ARCSync) isOldestPendingRunner(pod *v1.Pod, resource v1.ResourceName, 
 		return true
 	}
 
-	myPool := npuFIFOPool(pod)
+	// Liqo selects at most one virtual node, excluding all local nodes when
+	// it wins. A shared FIFO queue can span different NamespaceOffloading rules.
+	pod := pool.current
+	virtual := len(pool.candidates) == 1 && isVirtualNode(pool.candidates[0].node)
+	allowed := map[string]bool{pod.Namespace: true}
+	canUseVirtual := func(ns string) bool {
+		if ok, seen := allowed[ns]; seen {
+			return ok
+		}
+		offloading, found, err := pl.nsOffloadingLister.Get(ns)
+		allowed[ns] = err == nil && found && getEligibleVirtualNodes(pool.nodes, offloading)[pool.candidates[0].node.Name]
+		return allowed[ns]
+	}
 
 	// FIFO queue scoping: namespaces sharing the same scheduler-queue annotation form
 	// one queue (cross-namespace ordering); unannotated namespaces keep their own.
@@ -369,10 +371,10 @@ func (pl *ARCSync) isOldestPendingRunner(pod *v1.Pod, resource v1.ResourceName, 
 		if sameGang(pod, p) {
 			continue
 		}
-		if p.Status.Phase == v1.PodSucceeded || p.Status.Phase == v1.PodFailed {
+		if p.Spec.NodeName != "" || p.DeletionTimestamp != nil || p.Spec.SchedulerName != pod.Spec.SchedulerName {
 			continue
 		}
-		if p.Spec.NodeName != "" {
+		if p.Status.Phase != "" && p.Status.Phase != v1.PodPending {
 			continue
 		}
 		// Same FIFO queue (not necessarily same namespace) — see schedulerQueue.
@@ -380,44 +382,25 @@ func (pl *ARCSync) isOldestPendingRunner(pod *v1.Pod, resource v1.ResourceName, 
 			continue
 		}
 		otherResource, count, err := runnerDemand(p)
-		if err != nil || otherResource != resource || p.DeletionTimestamp != nil || p.Spec.SchedulerName != pod.Spec.SchedulerName {
+		if err != nil || otherResource != pool.resource {
 			continue
 		}
-		if nsHasOffloading {
-			if npuFIFOPool(p) != myPool {
-				continue
-			}
-		} else {
-			hasUnsharedConstraint := false
-			for k, v := range p.Spec.NodeSelector {
-				if pod.Spec.NodeSelector[k] != v {
-					hasUnsharedConstraint = true
-					break
-				}
-			}
-			if hasUnsharedConstraint {
-				continue
-			}
-		}
 		pTime := effTime(p)
-		if pTime.Before(myTime) || (pTime.Equal(myTime) && fifoTiebreak(p) < myTiebreak) {
-			if !canEverFit(nodes, p, resource, count, nsHasOffloading) {
-				continue
-			}
-			klog.V(4).InfoS("ARCSync: FIFO block — older runner exists",
-				"pod", pod.Name, "olderPod", p.Name,
-				"podCreated", myTime, "olderCreated", pTime)
-			return false
+		if pTime.After(myTime) || (pTime.Equal(myTime) && fifoTiebreak(p) >= myTiebreak) {
+			continue
 		}
+		if virtual && !canUseVirtual(p.Namespace) {
+			continue
+		}
+		if !pool.canEverFit(p, count) {
+			continue
+		}
+		klog.InfoS("ARCSync: FIFO hold — waiting for older runner pods",
+			"pod", klog.KObj(pod), "olderPod", klog.KObj(p), "resource", pool.resource,
+			"podCreated", myTime, "olderCreated", pTime)
+		return false
 	}
 	return true
-}
-
-func npuFIFOPool(pod *v1.Pod) string {
-	if v, ok := pod.Spec.NodeSelector["liqo.io/remote-cluster-id"]; ok {
-		return v
-	}
-	return "local"
 }
 
 // forgetDeletedClaim drops the tentative reservation of a runner pod the
@@ -672,12 +655,10 @@ func (pl *ARCSync) PreFilter(ctx context.Context, state *framework.CycleState, p
 	pl.mu.Unlock()
 
 	nodeFreeNPU := make(map[string]int64)
+	matches := podNodeMatcher(pod)
 	for _, nodeInfo := range nodeInfos {
 		node := nodeInfo.Node()
-		if node == nil || !canScheduleOnNode(pod, node) {
-			continue
-		}
-		if !nodeMatchesPodSelection(node, pod) {
+		if !matches(node) {
 			continue
 		}
 		allocatable := node.Status.Allocatable[fullResourceName]
@@ -734,18 +715,27 @@ func (pl *ARCSync) PreFilter(ctx context.Context, state *framework.CycleState, p
 	// CPU nodes appear as negative values (0 − reservation) and correctly
 	// reduce the cluster-wide total, preventing over-commitment.
 	var totalNPUFree int64
+	pool := fifoPool{current: pod, resource: fullResourceName, nodes: nodeInfos}
+	cpuPlaceholder := !podRequestsNPU(pod, fullResourceName)
 	for _, nodeInfo := range nodeInfos {
 		node := nodeInfo.Node()
 		if node == nil || !canScheduleOnNode(pod, node) {
 			continue
 		}
-		if isVirtualNode(node) {
-			if _, exists := nodeFreeNPU[node.Name]; !exists {
-				continue
-			}
+		_, eligible := nodeFreeNPU[node.Name]
+		virtual := isVirtualNode(node)
+		if virtual && !eligible {
+			continue
 		}
 		allocatable := node.Status.Allocatable[fullResourceName]
-		totalNPUFree += allocatable.Value() - nodeTotalOccupied[node.Name]
+		capacity := allocatable.Value()
+		totalNPUFree += capacity - nodeTotalOccupied[node.Name]
+
+		// Unlike global reservation accounting, FIFO only considers nodes
+		// eligible for this runner after affinity, Liqo and queue filtering.
+		if eligible && (capacity >= reqCount || (capacity == 0 && !virtual && cpuPlaceholder)) {
+			pool.candidates = append(pool.candidates, fifoNode{node: node, capacity: capacity})
+		}
 	}
 	// For a gang (LeaderWorkerSet group) member, admit only if the WHOLE group can
 	// fit: cluster-wide free NPU, with this group's own in-flight reservations added
@@ -770,9 +760,7 @@ func (pl *ARCSync) PreFilter(ctx context.Context, state *framework.CycleState, p
 		return nil, framework.NewStatus(framework.Unschedulable, "No node has enough available NPU slots to place the whole gang")
 	}
 
-	if workflowRunner(pod) == "" && !pl.isOldestPendingRunner(pod, fullResourceName, nodeInfos, nsHasOffloading) {
-		klog.InfoS("ARCSync: FIFO hold — waiting for older runner pods",
-			"pod", pod.Name)
+	if workflowRunner(pod) == "" && !pl.isOldestPendingRunner(&pool) {
 		return nil, framework.NewStatus(framework.Unschedulable, "FIFO: waiting for older runner pods to be scheduled first")
 	}
 
